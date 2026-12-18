@@ -76,8 +76,13 @@ if(0)if(addr>0xfffff)fpr("DWG %x\n",addr);
     return 0xffff;
 }
 
+extern int opt_thorrtc;
+U8 thor_rtc_get(void);
+void thor_rtc_write(A32 addr, U8 b);
 U8 dummy_bget(A32 addr)
 {
+	if (opt_thorrtc && (addr & 0xffffff) == 0xffff80) return thor_rtc_get();
+	if (opt_thorrtc && (addr & 0xffff00) == 0xffff00) return 0;	/* Thor I/O: UART and others idle */
 MCT(2);
 if(0)if(addr>0xfffff)fpr("DBG %x\n",addr);
     return 0xff;
@@ -97,6 +102,7 @@ if(0)if(addr>0xfffff)fpr("DWP %x\n",addr);
 
 void dummy_bput(A32 addr, U8 b)
 {
+	if (opt_thorrtc && ((addr & 0xffffff) == 0xffff80 || (addr & 0xffffff) == 0xffffc0)) { thor_rtc_write(addr, b); return; }
 MCT(6);
 if(0)if(addr>0xfffff)fpr("DBP %x\n",addr);
 }
@@ -474,8 +480,43 @@ MCT(33);
 #endif
 }
 
+#include <time.h>
+extern int opt_thorrtc;
+static U8 rtcreg[64] = {0,0,0,0,0,0,0,0,0,0, 0x20, 0x06};
+static int rtcidx = 0;
+static U8 rtc_val(int v)
+{
+	if (rtcreg[11] & 0x04) return (U8)v;		/* binary mode */
+	return (U8)(((v / 10) << 4) | (v % 10));	/* BCD mode */
+}
+U8 thor_rtc_get(void);
+static U8 thor_rtc_read(void)
+{
+	time_t t = time(NULL);
+	struct tm *m = localtime(&t);
+	switch (rtcidx) {
+	case 0: return rtc_val(m->tm_sec);
+	case 2: return rtc_val(m->tm_min);
+	case 4: return rtc_val(m->tm_hour);
+	case 6: return rtc_val(m->tm_wday + 1);
+	case 7: return rtc_val(m->tm_mday);
+	case 8: return rtc_val(m->tm_mon + 1);
+	case 9: return rtc_val(m->tm_year - 60);	/* Thor counts years from 1960 */
+	case 10: return rtcreg[10] & 0x7f;	/* never update-in-progress */
+	case 12: return 0;
+	case 13: return 0x80;			/* battery good */
+	default: return rtcreg[rtcidx & 63];
+	}
+}
+U8 thor_rtc_get(void) { return thor_rtc_read(); }
+void thor_rtc_write(A32 addr, U8 b)
+{
+	if ((addr & 0xffff) == 0xffc0) rtcidx = b & 63;
+	else rtcreg[rtcidx] = b;
+}
 U8 rommem_bget(A32 addr)
 {
+	if (opt_thorrtc && addr == 0xff80) return thor_rtc_read();
 MCT(34);
 
 #if DO_TRACE
@@ -515,6 +556,7 @@ MCT(37);
 
 void rommem_bput(A32 addr, U8 b)
 {
+	if (opt_thorrtc && (addr == 0xff80 || addr == 0xffc0)) { thor_rtc_write(addr, b); return; }
 MCT(38);
 	fpr("WB%x %x\n",addr,m68k_getpc());
 }

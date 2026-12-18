@@ -541,6 +541,9 @@ char ChBufQuit2[256];
 		mouse_xpos=(mouse_xpos*(512+128))/win_w;	// stay a bit ahead
 		mouse_ypos=(mouse_ypos*(256+64))/win_h;
 		mouse_button=wParam & 0x03;
+		{ extern int opt_mouse_keys;
+		  if (opt_mouse_keys && message != WM_MOUSEMOVE)
+			fpr("WIN msg=%x button=%d x=%d y=%d t=%lu\n", message, mouse_button, mouse_xpos, mouse_ypos, (unsigned long)GetTickCount()); }
 		return 0;
 
 	case WM_COMMAND:
@@ -785,7 +788,8 @@ WNDCLASS wndclass;
 	make_dirty();
 
 	ql_main1(argc,argv);	/* get options */
-	if (wincfg_main(hInstance)!=1)
+	extern int opt_no_dialog;
+	if (opt_no_dialog || wincfg_main(hInstance)!=1)
 			{
 				ShowWindow(hwnd, nCmdShow);
 				UpdateWindow(hwnd);

@@ -1,3 +1,4 @@
+#include <string.h>
 /*
 	QLAY - Sinclair QL emulator
 	Copyright Jan Venema 1998
@@ -19,7 +20,8 @@
 
 //#include "winmain.h"
 
-#define QDOSTIME (9*365+2)*86400	/* adjust 9 years and 2 days */
+#define QDOSTIME ((9*365+2)*86400-(opt_epoch83?8035*86400:0))	/* 1961, or 1983 with -E */
+extern int opt_epoch83;
 
 /* xternal? */
 U8 qliord_b(A32 a);
@@ -32,10 +34,15 @@ static void do_50Hz(void);
 static void do_1Hz(void);
 static void do_mdv_motor(void);
 static void do_mouse_xm(void);
+extern int opt_mouse_keys, opt_mk_tick;
+extern char opt_serfile[256];
+extern int opt_tracepc;
+static FILE *serfeed=NULL;
 
 /* internal */
 static void wr8049(A32 addr, U8 data);
 static void exec_IPCcmd(int cmd);
+int mk_dblseq=0;	/* -B: keyrow reads left in a double click */
 static void wrvidcntl(U8 d);
 static void wrmdvdata(U8 x);
 static void wrmdvcntl(U8 x);
@@ -119,6 +126,33 @@ int mdvghstate;				/* mdv g/h/g/s progress indicator */
 int mdvdoub2;				/* 2 2 mdv command */
 int mdvwra;				/* mdv write actions */
 
+/* -X: continuous-tape microdrives */
+extern int opt_mdx;
+#define MDX_LEN 174930		/* cells in a blank tape loop */
+#define MDX_CELL 40		/* instructions per cell (one byte on tape) */
+#define MDX_TICK 80		/* event tick while a motor runs */
+#define MDX_GAPIRQ 4		/* gap cells before the gap interrupt */
+typedef struct { U8 *d; U8 *g; U32 len; U32 pos; int dirty; int savable; } mdxt;
+static mdxt mdxtape[NUMOFDRIVES];
+static int mdx_ctl=2, mdx_sel=0, mdx_drv=-1;
+static U32 mdx_last;
+static int mdx_txfull, mdx_txbuf, mdx_wn;
+static int mdx_sync, mdx_z, mdx_f, mdx_rxvalid, mdx_rxread, mdx_rxbuf, mdx_rn;
+static U32 mdx_rxt, mdx_wpos;
+static int mdx_curgap=1, mdx_gaprun;
+static U8 mdx_mask, mdx_wb[16], mdx_rb[16];
+static void mdx_load(int i);
+static void mdx_advance(void);
+static U8 mdx_status(void);
+static U8 mdx_rddata(void);
+static void mdx_wrdata(U8 d);
+static void mdx_ctrl(U8 x);
+static int mdx_writable(void);
+static void mdx_reset(void);
+static int mdvrd;			/* a read happened since the motor started */
+static int mdvfmt;			/* formatting: tape loop is NOSECTS-1 frames */
+static int mdvsplice;			/* formatting: frame that keeps nothing */
+
 
 /* don't split this into 4 byte reads, it may get interrupted... */
 /* 980516: get the local time via GMT offset */
@@ -186,6 +220,7 @@ int p=0,q=0; /*debug*/
 			if(IPC020==0xa5)IPC020=0; /* clear end marker */
 			return (U8)t&0xff;
 		}
+		if (opt_mdx && (ZXmode&0x18)==0x10) return mdx_status();
 		{ int t;t=dt_event(0); if (t<7) return(0); }/*970730*/
 /*082g*/
 		if ((ZXmode&0x10)==0) { /* TXSER mode */
@@ -196,6 +231,7 @@ if(0)			fpr("R020tx%d ",REG18020tx);
 			return(0x0);
 		} else { /* return MDV responses */
 			if (!mdvpresent) return(0);
+			mdvrd=1;
 			if (mdvwrite==0) {
 			  	if ((mdvghstate==0)||(mdvghstate==2)) {
 						/* find GAP?? */
@@ -237,6 +273,7 @@ if(p)					fpr("BC%03x ",bcnt);
 		}
 	}
 	if ((a==0x18022)||(a==0x18023)) {
+		if (opt_mdx) return mdx_rddata();
 if(p)fpr("*D*%d %02x %03x ",mdvghstate,mdvixs,mdvixb);
 		if ((mdvixb==0x2c)&&(mdvdoub2==1)&&(dt_event(1)<125)) {/*970730*/
 if(0)fpr("< ");
@@ -261,9 +298,10 @@ int p=0;/*debug*/
 	if (a==0x18001) {if(p)fpr("W18001:%02x ",d);sclck(0,d);}
 	if (a==0x18002) wrZX8302(d);
 	if (a==0x18003) wr8049(a,d);
-	if (a==0x18020) {if(p)fpr("W020:%x:%02x \n",m68k_getpc(),d);wrmdvcntl(d);}
+	if (a==0x18020) {if(p)fpr("W020:%x:%02x \n",m68k_getpc(),d);if(opt_mdx)mdx_ctrl(d);else wrmdvcntl(d);}
 	if (a==0x18021) {
 		if(p)fpr("W021:%x:%02x ",m68k_getpc(),d);
+		if (opt_mdx) mdx_mask=d&0xe0;
 		REG18021&=~d;				/* clear interrupts */
 return;
 		REG18021=(d&0xe0) | (REG18021&0x1f);	/* copy upper 3 bits */
@@ -271,7 +309,7 @@ return;
 	}
 	if (a==0x18022) {
 		if(p)fpr("W022:%02x ",d);
-		if ((ZXmode&0x18)==0x10) wrmdvdata(d);
+		if ((ZXmode&0x18)==0x10) { if (opt_mdx) mdx_wrdata(d); else wrmdvdata(d); }
 		else wrserdata(d);
 	}
 	if (a==0x18023) {if(p)fpr("W023:%02x ",d);}
@@ -292,6 +330,7 @@ static void wrmdvdata(U8 x)
 {
 	if (!mdvpresent) return; /* is this necessary ? */
 	if (mdvwp) return;
+	if (mdvfmt && mdvixs==mdvsplice) { mdvixb=(mdvixb+1)%SECTLEN; return; }	/* the splice keeps nothing */
 /*	if(mdvixb<0x40)fpr("M%02x%02x ",mdvixs,mdvixb);*/
 	mdv[mdvixs*SECTLEN+mdvixb]=x;
 	mdvwra++;
@@ -343,7 +382,7 @@ if(p)		fpr("p%d x%d; %d>25 %ld\n",pcntl,x,tmp,cycle);
 		mdvcnt=0;mcnt=0; mdvdoub2=0; pcntl=-1;
 	}
 
-	if ((pcntl==2)&&(x==2)) {mdvdoub2=1;}
+	if ((pcntl==2)&&(x==2)) {mdvdoub2=(mdvixb==0x2c);}	/* only the (02 02) after the block header */
 	if ((pcntl==2)&&(x==0)) {
 /*zkul980620*/
 //	if ((pcntl==2)&&((x==0)||(x==1))) {
@@ -377,6 +416,13 @@ if(p)		fpr("p%d x%d; %d>25 %ld\n",pcntl,x,tmp,cycle);
 
 		break;
 	  case 0x0a:	/* erase off? */
+		if (!mdvrd && !mdvfmt && mdvpresent && !mdvwp) {	/* FORMAT starts */
+			mdvfmt=1;
+			memset(&mdv[(NOSECTS-1)*SECTLEN],0,SECTLEN);
+			if (mdvixs==NOSECTS-1) mdvixs=0;
+			mdvsplice=(mdvixs+128)%(NOSECTS-1);
+			memset(&mdv[mdvsplice*SECTLEN],0,SECTLEN);
+		}
 		if (mdvixb>0x40) { /* somewhere after the sector header */
 			mdv_next_sect();
 			mdvixb=0;
@@ -393,6 +439,8 @@ if(p)		fpr("p%d x%d; %d>25 %ld\n",pcntl,x,tmp,cycle);
 static void mdv_select(int drive)
 {
 	mdvnum=drive;
+	mdvrd=0;
+	mdvfmt=0;
  	mdvixb=0;
 	mdvwrite=0;
 	mdvghstate=0;
@@ -436,6 +484,7 @@ int i; // Jimmy 093 - Remove : int s;
 static void mdv_next_sect()
 {
 	mdvixs=(mdvixs+1)%NOSECTS;
+	if (mdvfmt && mdvixs==NOSECTS-1) mdvixs=0;
 }
 
 /*18002*/
@@ -658,6 +707,11 @@ if(0)		fpr("BR:%d ",IPCbaud);
 		int row;
 		row=cmd;
 		IPCreturn=get_keyrow(row);
+		if (row == 1 && mk_dblseq > 0) {	/* -B: SPACE down, up, down over keyrow reads */
+			extern int opt_mk_dbl;
+			if (mk_dblseq > 2*opt_mk_dbl || mk_dblseq <= opt_mk_dbl) IPCreturn |= 0x40; else IPCreturn &= ~0x40;
+			mk_dblseq--;
+		}
 		IPCcnt=8;
 		cmd=0x10;
 	}
@@ -706,8 +760,9 @@ if(0)		fpr("B%d:%x ",params,cmd);
 	}
 
 	switch(cmd) {
-		case 0: /* init */
+		case 0: /* init, no reply */
 			fpr("IPC%02x ",cmd);
+			IPCwfc=1;
 			break;
 		case 1: /* get interrupt status */
 /*fpr("GI ");*/
@@ -715,6 +770,11 @@ if(0)		fpr("B%d:%x ",params,cmd);
 			if (keys_available()||k_press()) IPCreturn|=0x01;
 			if (use_debugger||fakeF1) IPCreturn|=0x01; /* fake kbd interrupt */
 			if (IPCbeeping) IPCreturn|=0x02;
+			if (opt_mdx && mdx_writable()) IPCreturn|=0x40;
+			if ((ser12oc&0x01) && serfeed && ser_rcv_size(0) < 1024) {
+				U8 fb[256]; int fn = fread(fb, 1, sizeof(fb), serfeed);
+				if (fn > 0) ser_rcv_enqueue(0, fn, fb);
+			}
 			if (ser12oc&0x01) { /* SER1 */
 				if (ser_rcv_size(0)>0) {
 					IPCreturn|=0x10;
@@ -734,7 +794,10 @@ if(0)		fpr("B%d:%x ",params,cmd);
 			if (cmd==2) {
 				ser12oc|=1;
 				fpr("Open Ser 1, ZXb: %d\n",ZXbaud);
-				open_serial(0,ZXbaud,0);
+				if (opt_serfile[0]) {
+					if (!serfeed) serfeed = fopen(opt_serfile, "rb");
+					fpr("SER1 desde archivo %s: %s\n", opt_serfile, serfeed ? "abierto" : "NO SE PUDO ABRIR");
+				} else open_serial(0,ZXbaud,0);
 			}
 			if (cmd==3) {
 				ser12oc|=2;
@@ -744,7 +807,7 @@ if(0)		fpr("B%d:%x ",params,cmd);
 			if (cmd==4) {
 				ser12oc&=0xfe;
 				fpr("Close Ser 1\n");
-				close_serial(0);
+				if (!opt_serfile[0]) close_serial(0);
 			}
 			if (cmd==5) {
 				ser12oc&=0xfd;
@@ -854,6 +917,7 @@ void init_QL()
 {
 	init_mdvs();
 	mdv_select(0);
+	if (opt_mdx) mdx_reset();
 	init_events();
 	ZXmode=0;
 	ZXbaud=9600;
@@ -889,6 +953,7 @@ int i,nod;
 				*p='\0';
 			}
 			strcpy(mdrive[i].name,mdvfn[i]);
+			if (opt_mdx) { mdx_load(i); mdrive[i].present=1; continue; }
 			mdv=mdrive[i].data;
 			mdvpresent=1;
 			strcpy(mdvname,mdvfn[i]);
@@ -982,16 +1047,21 @@ int	e;
 		if(0)fpr("I5 ");
 	}
 	if (cycle==emdv) { /* MDV gap interrupt, 31 msec */
+		if (opt_mdx) {
+			mdx_advance();
+			emdv=cycle+(mdx_drv>=0 ? MDX_TICK : 5*qlay1msec);
+		} else {
 		if (regs.intmask < 2 ) {
 			do_mdv_motor();
 		}
 		emdv=cycle+5*qlay1msec; // Jimmy 093 - To increase MDV Speed ! - 5 -> 31
+		}
 		e++;
 		if(0)fpr("IM ");
 	}
 	if (cycle==emouse) { /* mouse interrupt, x msec */
 		do_mouse_xm();
-		emouse=cycle+2*qlay1msec;
+		emouse=cycle+(opt_mouse_keys ? opt_mk_tick : 2*qlay1msec);
 		e++;
 		if(0)fpr("IMo ");
 	}
@@ -1129,6 +1199,7 @@ int irq_level()
 
 static void do_50Hz()
 {
+	if (opt_tracepc > 0) { opt_tracepc--; fpr("PC %06lx SR %04x A2 %08lx A3 %08lx A6 %08lx A7 %08lx D0 %08lx D1 %08lx\n", (unsigned long)m68k_getpc(), regs.sr, (unsigned long)regs.a[2], (unsigned long)regs.a[3], (unsigned long)regs.a[6], (unsigned long)regs.a[7], (unsigned long)regs.d[0], (unsigned long)regs.d[1]); }
 	specialflags|=SPCFLAG_INT;
 	REG18021|=0x08;
 	/*flash_colors();*/
@@ -1186,6 +1257,51 @@ void do_mouse(int x, int y, int b) {
 }
 
 /* called each ? msec simulated */
+/* -K: the host mouse acts like a 1986 joystick-port QL mouse.
+   Movement is turned into cursor keys held for whole 20 ms frames, one frame per
+   opt_mouse_keys units of movement; left button = SPACE, right button = ENTER. */
+extern int opt_mouse_keys, opt_mk_tick, opt_mk_pulse, mouse_xpos, mouse_ypos, mouse_button, opt_mk_lim, opt_mk_ystep, opt_mk_dbl, mk_dblseq;
+extern void my_kbd_handler(int);
+extern unsigned long __stdcall GetTickCount(void);
+static void mk_key(int code, int *state, int want)
+{
+	if (*state == want) return;
+	*state = want;
+	if (code == 0x39 || code == 0x1c)
+		fpr("QL %s %s cycle=%lu t=%lu\n", code == 0x39 ? "SPACE" : "ENTER", want ? "down" : "up",
+			(unsigned long)cycle, (unsigned long)GetTickCount());
+	my_kbd_handler(want ? code : (code | 0x8000));
+}
+static void mouse_keys_tick(void)
+{
+static int ax=0, ay=0, px=-1, py=-1, kr=0, kl=0, ku=0, kd=0, ksp=0, ken=0;
+static int pb=0, nsp=0, nen=0;
+int b = mouse_button, s = opt_mouse_keys, sy = opt_mk_ystep ? opt_mk_ystep : opt_mouse_keys;
+int lim = s*opt_mk_lim, limy = sy*opt_mk_lim;
+	if (px < 0) { px = mouse_xpos; py = mouse_ypos; }
+	ax += mouse_xpos - px; ay += mouse_ypos - py;
+	px = mouse_xpos; py = mouse_ypos;
+	if (ax > lim) ax = lim; if (ax < -lim) ax = -lim;
+	if (ay > limy) ay = limy; if (ay < -limy) ay = -limy;
+	if (b & 3) {
+		mk_key(0x14d, &kr, 0); mk_key(0x14b, &kl, 0);
+		mk_key(0x150, &kd, 0); mk_key(0x148, &ku, 0);
+		ax = 0; ay = 0;
+	}
+	if ((b & 1) && !(pb & 1)) nsp = opt_mk_pulse;
+	if ((b & 2) && !(pb & 2)) { if (opt_mk_dbl) mk_dblseq = 3*opt_mk_dbl; else nen = opt_mk_pulse; }
+	pb = b;
+	mk_key(0x39, &ksp, nsp > 0);
+	mk_key(0x1c, &ken, nen > 0);
+	if (nsp > 0) nsp--;
+	if (nen > 0) nen--;
+	if (b & 3) return;
+	if (ax >= s) { mk_key(0x14d, &kr, 1); ax -= s; } else mk_key(0x14d, &kr, 0);
+	if (ax <= -s) { mk_key(0x14b, &kl, 1); ax += s; } else mk_key(0x14b, &kl, 0);
+	if (ay >= sy) { mk_key(0x150, &kd, 1); ay -= sy; } else mk_key(0x150, &kd, 0);
+	if (ay <= -sy) { mk_key(0x148, &ku, 1); ay += sy; } else mk_key(0x148, &ku, 0);
+}
+
 static void do_mouse_xm()
 {
 int	x,y,b;
@@ -1194,6 +1310,7 @@ static	int no_delta=1;
 
 #define	sensi 2
 
+	if (opt_mouse_keys) { mouse_keys_tick(); return; }
 	if (!Mavail) return;
 	get_mouse_state(&x,&y,&b);
 
@@ -1248,4 +1365,192 @@ static	int no_delta=1;
 static void do_tx()
 {
 	REG18020tx&=~0x02;	/* clear tx busy bit: byte is transmitted */
+}
+
+
+/* ---------------- -X: continuous-tape microdrives ---------------- */
+
+static void mdx_hunt(void)
+{
+	mdx_sync=0; mdx_z=0; mdx_f=0; mdx_rxvalid=0;
+}
+
+static void mdx_reset(void)
+{
+	mdx_ctl=2; mdx_sel=0; mdx_drv=-1; mdx_txfull=0; mdx_wn=-1; mdx_rn=0;
+	mdx_curgap=1; mdx_gaprun=0; mdx_mask=0;
+	mdx_hunt();
+}
+
+static void mdx_load(int i)
+{
+mdxt *t=&mdxtape[i];
+FILE *f;
+U8 h[16];
+long n;
+int c;
+
+	if (t->d) free(t->d);
+	if (t->g) free(t->g);
+	t->len=MDX_LEN; t->pos=0; t->dirty=0; t->savable=1;
+	f=fopen(mdrive[i].name,"rb");
+	if (f && fread(h,1,16,f)==16 && memcmp(h,"QLAYMDX1",8)==0) {
+		t->len=((U32)h[8]<<24)|((U32)h[9]<<16)|((U32)h[10]<<8)|h[11];
+		t->pos=((U32)h[12]<<24)|((U32)h[13]<<16)|((U32)h[14]<<8)|h[15];
+		if (t->len<1000 || t->len>4000000) t->len=MDX_LEN;
+		if (t->pos>=t->len) t->pos=0;
+		t->d=malloc(t->len); t->g=malloc(t->len);
+		if (fread(t->d,1,t->len,f)!=t->len || fread(t->g,1,t->len,f)!=t->len) {
+			memset(t->d,0,t->len); memset(t->g,1,t->len);
+			fpr("MDX: %s is short, blank tape\n",mdrive[i].name);
+		} else fpr("MDX: mdv%d tape %s, %lu cells\n",i+1,mdrive[i].name,(unsigned long)t->len);
+		fclose(f);
+		return;
+	}
+	t->d=malloc(t->len); t->g=malloc(t->len);
+	memset(t->d,0,t->len); memset(t->g,1,t->len);
+	if (f) {	/* not ours: blank tape, and keep the file unless it is all zero */
+		fseek(f,0,SEEK_SET);
+		n=0; while ((c=getc(f))!=EOF) if (c) n++;
+		fclose(f);
+		if (n) { t->savable=0; fpr("MDX: %s is not a tape image, mdv%d is a blank tape that will not be saved\n",mdrive[i].name,i+1); return; }
+	}
+	fpr("MDX: mdv%d blank tape %s\n",i+1,mdrive[i].name);
+}
+
+static void mdx_save(int i)
+{
+mdxt *t=&mdxtape[i];
+FILE *f;
+U8 h[16];
+
+	if (!t->d || !t->dirty || !t->savable || mdrive[i].wrprot) return;
+	memcpy(h,"QLAYMDX1",8);
+	h[8]=t->len>>24; h[9]=t->len>>16; h[10]=t->len>>8; h[11]=t->len;
+	h[12]=t->pos>>24; h[13]=t->pos>>16; h[14]=t->pos>>8; h[15]=t->pos;
+	f=fopen(mdrive[i].name,"wb");
+	if (!f) { fpr("MDX: cannot write %s\n",mdrive[i].name); return; }
+	fwrite(h,1,16,f); fwrite(t->d,1,t->len,f); fwrite(t->g,1,t->len,f);
+	fclose(f);
+	t->dirty=0;
+	if (opt_mdx>1) fpr("MDX: saved %s\n",mdrive[i].name);
+}
+
+static void mdx_logrec(const char *w, int n, U8 *b, U32 pos)
+{
+int i;
+	if (opt_mdx<2) return;
+	fpr("MDX %s mdv%d @%lu n=%d:",w,mdx_drv+1,(unsigned long)pos,n);
+	for (i=0;i<n && i<16;i++) fpr(" %02x",b[i]);
+	fpr("\n");
+}
+
+static void mdx_rx(int v, int gap)
+{
+	if (gap) {
+		if (mdx_sync && mdx_rn) mdx_logrec("RD",mdx_rn,mdx_rb,mdxtape[mdx_drv].pos);
+		mdx_hunt(); mdx_rn=0;
+		return;
+	}
+	if (!mdx_sync) {
+		if (v==0) { mdx_z++; mdx_f=0; }
+		else if (v==0xff && mdx_z>=2) { if (++mdx_f==2) { mdx_sync=1; mdx_rxvalid=0; mdx_rn=0; } }
+		else { mdx_z=0; mdx_f=0; }
+		return;
+	}
+	mdx_rxbuf=v; mdx_rxvalid=1; mdx_rxread=0; mdx_rxt=mdx_last;
+}
+
+static void mdx_cell(void)
+{
+mdxt *t=&mdxtape[mdx_drv];
+U32 p=t->pos;
+int wp=mdrive[mdx_drv].wrprot;
+
+	if (mdx_ctl&0x04) {		/* write */
+		if (!wp) { t->d[p]=mdx_txfull?mdx_txbuf:0; t->g[p]=0; t->dirty=1; }
+		if (mdx_txfull && mdx_wn>=0) { if (mdx_wn<16) mdx_wb[mdx_wn]=mdx_txbuf; if (mdx_wn==0) mdx_wpos=p; mdx_wn++; }
+		mdx_txfull=0;
+	} else if (mdx_ctl&0x08) {	/* erase */
+		if (!wp) { t->d[p]=0; t->g[p]=1; t->dirty=1; }
+	} else mdx_rx(t->d[p],t->g[p]);
+	mdx_curgap=t->g[p];
+	if (mdx_curgap) {
+		if (++mdx_gaprun==MDX_GAPIRQ && !(mdx_ctl&0x0c) && (mdx_mask&0x20)) {
+			REG18021|=0x01;
+			specialflags|=SPCFLAG_INT;
+		}
+	} else mdx_gaprun=0;
+	t->pos=(p+1)%t->len;
+}
+
+static void mdx_advance(void)
+{
+U32 n;
+	if (mdx_drv<0) { mdx_last=cycle; return; }
+	n=(cycle-mdx_last)/MDX_CELL;
+	while (n--) { mdx_last+=MDX_CELL; mdx_cell(); }
+}
+
+static void mdx_newsel(void)
+{
+int d=-1,i;
+	for (i=0;i<NUMOFDRIVES;i++) if (mdx_sel&(1<<i)) { d=i; break; }
+	if (d>=0 && !(mdrive[d].present && mdxtape[d].d)) d=-1;
+	if (d==mdx_drv) return;
+	if (mdx_drv>=0) mdx_save(mdx_drv);
+	mdx_drv=d; mdx_last=cycle; mdx_gaprun=0; mdx_curgap=1; mdx_rn=0;
+	mdx_hunt();
+	if (opt_mdx>1 && d>=0) fpr("MDX motor mdv%d @%lu pc=%x\n",d+1,(unsigned long)mdxtape[d].pos,m68k_getpc());
+	mdvnum=d+1; update_LED();
+	if (d>=0) { emdv=cycle+MDX_TICK; eval_next_event(); }
+}
+
+static void mdx_ctrl(U8 x)
+{
+	mdx_advance();
+	if (opt_mdx>1 && (x&0x0c)!=(mdx_ctl&0x0c) && mdx_drv>=0)
+		fpr("MDX ctl %02x->%02x @%lu pc=%x\n",mdx_ctl,x,(unsigned long)mdxtape[mdx_drv].pos,m68k_getpc());
+	if ((mdx_ctl&0x04) && !(x&0x04)) {	/* end of a written record */
+		if (mdx_wn>0) mdx_logrec("WR",mdx_wn,mdx_wb,mdx_wpos);
+		mdx_txfull=0;
+	}
+	if (!(mdx_ctl&0x04) && (x&0x04)) mdx_wn=0;
+	if ((mdx_ctl&0x02) && !(x&0x02)) {	/* select clock falls: shift in bit 0 */
+		mdx_sel=((mdx_sel<<1)|(x&1))&0xff;
+		mdx_ctl=x;
+		mdx_newsel();
+	}
+	if (!(x&0x0c)) { if (mdx_sync && mdx_rn) mdx_logrec("RD",mdx_rn,mdx_rb,mdx_drv>=0?mdxtape[mdx_drv].pos:0); mdx_hunt(); mdx_rn=0; }
+	mdx_ctl=x;
+}
+
+static U8 mdx_status(void)
+{
+U8 s=0;
+	mdx_advance();
+	if (mdx_drv<0) return 0x08;
+	if (mdx_curgap) s|=0x08;
+	if (mdx_txfull) s|=0x02;
+	if (mdx_sync && mdx_rxvalid && !mdx_rxread && (cycle-mdx_rxt)<MDX_CELL/2) s|=0x04;
+	return s;
+}
+
+static U8 mdx_rddata(void)
+{
+	mdx_advance();
+	if (mdx_sync && mdx_rxvalid && !mdx_rxread) { if (mdx_rn<16) mdx_rb[mdx_rn]=mdx_rxbuf; mdx_rn++; }
+	mdx_rxread=1;
+	return (U8)mdx_rxbuf;
+}
+
+static void mdx_wrdata(U8 d)
+{
+	mdx_advance();
+	mdx_txbuf=d; mdx_txfull=1;
+}
+
+static int mdx_writable(void)
+{
+	return mdx_drv>=0 && !mdrive[mdx_drv].wrprot && mdxtape[mdx_drv].savable;
 }

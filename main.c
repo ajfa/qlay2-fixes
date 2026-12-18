@@ -37,6 +37,18 @@ int		fake_joystick = 0;
 T_KEYB	opt_keyb = KEYB_US;
 U32		qlay1msec=400; /*0.82c*/
 int		fakeF1=0;
+int		opt_mouse_keys=0;
+int		opt_mk_lim=6;
+int		opt_mk_ystep=0;
+int		opt_mk_dbl=0;
+int		opt_no_dialog=0;
+int		opt_mk_tick=4000;
+int		opt_mk_pulse=1;
+char		opt_serfile[256]="";
+int		opt_tracepc=0;
+int		opt_thorrtc=0;
+int		opt_mdx=0;
+int		opt_epoch83=0;
 int		iatrace=0;
 int		screen_res = 2; // Jimmy 095 - Adding Screen Sizes
 int		opt_busy_wait = 0;
@@ -147,9 +159,50 @@ static void parse_cmdline(int argc, char **argv)
 int c;
 	// Jimmy 093 - Attention les : (deux-points) servent a donné un argument
 	while(((c = getopt(argc, argv,
-		"Al:L:Df:gd:hxF:ac:SJm:M0:1:2:3:4:5:6:7:8:r:H:op:w:ik:u:sGC")) != EOF)) {
+		"Al:L:Df:gd:hxF:ac:SJm:M0:1:2:3:4:5:6:7:8:r:H:op:w:ik:u:sGCK:NQ:P:R:T:ZEU:Y:B:X:")) != EOF)) {
 
 	switch(c) {
+	case 'K':	/* host mouse drives the QL cursor keys, SPACE and ENTER */
+		opt_mouse_keys = atoi(optarg);
+		if (opt_mouse_keys < 1) opt_mouse_keys = 1;
+		break;
+	case 'B':	/* mouse-keys: right button = double SPACE */
+		opt_mk_dbl = atoi(optarg);
+		if (opt_mk_dbl < 1) opt_mk_dbl = 1;
+		break;
+	case 'U':	/* mouse-keys: movement kept, in steps */
+		opt_mk_lim = atoi(optarg);
+		if (opt_mk_lim < 1) opt_mk_lim = 1;
+		break;
+	case 'Y':	/* mouse-keys: vertical step */
+		opt_mk_ystep = atoi(optarg);
+		break;
+	case 'E':	/* clock counts from 1983, as 68K/OS expects */
+		opt_epoch83 = 1;
+		break;
+	case 'X':	/* continuous-tape microdrives (68K/OS); 2 = also log them */
+		opt_mdx = atoi(optarg);
+		break;
+	case 'Z':	/* CST Thor battery clock at 0xFFC0/0xFF80 */
+		opt_thorrtc = 1;
+		break;
+	case 'T':	/* log the PC at each 50 Hz frame, for this many frames */
+		opt_tracepc = atoi(optarg);
+		break;
+	case 'R':	/* SER1 receive comes from this file */
+		strncpy(opt_serfile, optarg, 255);
+		break;
+	case 'P':	/* mouse-keys click pulse, in ticks */
+		opt_mk_pulse = atoi(optarg);
+		if (opt_mk_pulse < 1) opt_mk_pulse = 1;
+		break;
+	case 'Q':	/* mouse-keys tick, in 68000 instructions */
+		opt_mk_tick = atoi(optarg);
+		if (opt_mk_tick < 100) opt_mk_tick = 100;
+		break;
+	case 'N':	/* start without the configuration dialog */
+		opt_no_dialog = 1;
+		break;
 	
 	case 'G':		// Jimmy 093 - G : GDI Full Screen
 		opt_GDI_FullScreen = GDI_MAXIMISE;
@@ -529,6 +582,16 @@ char	*kb;
 	
 	// Jimmy 093 - Writing Bolean Mouse option
 	if (!opt_use_mouse) fprintf(f,"-M\n");
+	if (opt_mouse_keys) fprintf(f,"-K %d\n",opt_mouse_keys);
+	if (opt_no_dialog) fprintf(f,"-N\n");
+	if (opt_thorrtc) fprintf(f,"-Z\n");
+	if (opt_mdx) fprintf(f,"-X %d\n",opt_mdx);
+	if (opt_epoch83) fprintf(f,"-E\n");
+	if (opt_mouse_keys) fprintf(f,"-Q %d\n",opt_mk_tick);
+	if (opt_mouse_keys) fprintf(f,"-P %d\n",opt_mk_pulse);
+	if (opt_mouse_keys && opt_mk_lim != 6) fprintf(f,"-U %d\n",opt_mk_lim);
+	if (opt_mouse_keys && opt_mk_ystep) fprintf(f,"-Y %d\n",opt_mk_ystep);
+	if (opt_mouse_keys && opt_mk_dbl) fprintf(f,"-B %d\n",opt_mk_dbl);
 
 	// Jimmy 093 - Writing Bolean ALT Key
 	if (!opt_use_altkey) fprintf(f,"-A\n");
