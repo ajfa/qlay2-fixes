@@ -1,0 +1,5 @@
+*.exe
+*.o
+QLAY2.LOG
+QLAY2.INI
+build/
